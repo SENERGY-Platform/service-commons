@@ -27,7 +27,11 @@ import (
 )
 
 func ExchangeUserToken(keycloakEndpoint, clientId, clientSecret, userId string) (token Token, expiration time.Duration, err error) {
-	resp, err := http.PostForm(keycloakEndpoint+"/auth/realms/master/protocol/openid-connect/token", url.Values{
+	return exchangeUserToken(http.DefaultClient, keycloakEndpoint, clientId, clientSecret, userId)
+}
+
+func exchangeUserToken(client *http.Client, keycloakEndpoint, clientId, clientSecret, userId string) (token Token, expiration time.Duration, err error) {
+	resp, err := client.PostForm(keycloakEndpoint+"/auth/realms/master/protocol/openid-connect/token", url.Values{
 		"client_id":         {clientId},
 		"client_secret":     {clientSecret},
 		"grant_type":        {"urn:ietf:params:oauth:grant-type:token-exchange"},
@@ -36,11 +40,11 @@ func ExchangeUserToken(keycloakEndpoint, clientId, clientSecret, userId string) 
 	if err != nil {
 		return
 	}
+	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		slog.Error("GetUserToken()", "status", resp.StatusCode, "error", string(body))
 		err = errors.New("access denied")
-		resp.Body.Close()
 		return
 	}
 	var openIdToken OpenidToken

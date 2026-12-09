@@ -26,6 +26,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -426,8 +427,8 @@ func TestJWTGrantTokenSourceDoesNotCacheErrors(t *testing.T) {
 	}))
 	defer server.Close()
 	source := NewJWTGrantTokenSource(server.URL, "client", "secret", keys)
-	if _, err := source.Token("user-1"); err == nil {
-		t.Fatal("expected error from first grant")
+	if _, err := source.Token("user-1"); !errors.Is(err, ErrJWTGrantRejected) {
+		t.Fatalf("expected ErrJWTGrantRejected from first grant, got %v", err)
 	}
 	if _, err := source.Token("user-1"); err != nil {
 		t.Fatalf("expected the second request to grant again, got %v", err)
@@ -478,5 +479,48 @@ func TestJWTGrantTokenSourceWithoutKeysUsesLegacyExchange(t *testing.T) {
 	}
 	if requests.Load() != 1 {
 		t.Errorf("expected 1 cached legacy exchange, got %d", requests.Load())
+	}
+}
+
+func TestJWTGrantServerErrorIsNotRejected(t *testing.T) {
+	keys := testGrantKeys(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer server.Close()
+	_, _, err := ExchangeUserTokenJWTGrant(server.URL, "client", "secret", keys, "user-1")
+	if err == nil || errors.Is(err, ErrJWTGrantRejected) {
+		t.Fatalf("expected a server error that is not ErrJWTGrantRejected, got %v", err)
+	}
+}
+
+func TestJWTGrantTokenSourceKeepsTokensPerUser(t *testing.T) {
+	keys := testGrantKeys(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+		}
+		claims := golangjwt.MapClaims{}
+		if _, _, err := golangjwt.NewParser().ParseUnverified(r.Form.Get("assertion"), claims); err != nil {
+			t.Error(err)
+		}
+		at, err := golangjwt.NewWithClaims(golangjwt.SigningMethodHS256, golangjwt.MapClaims{"sub": claims["sub"]}).SignedString([]byte("x"))
+		if err != nil {
+			t.Error(err)
+		}
+		_ = json.NewEncoder(w).Encode(OpenidToken{AccessToken: at, ExpiresIn: 300})
+	}))
+	defer server.Close()
+	source := NewJWTGrantTokenSource(server.URL, "client", "secret", keys)
+	for i := 0; i < 2; i++ {
+		for _, user := range []string{"user-1", "user-2"} {
+			token, err := source.Token(user)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if token.GetUserId() != user {
+				t.Errorf("token for %s carries user %s", user, token.GetUserId())
+			}
+		}
 	}
 }

@@ -38,6 +38,10 @@ import (
 
 const jwtGrantType = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 
+// ErrJWTGrantRejected wraps the error of a grant that Keycloak answered with a 4xx status,
+// for example an unknown user or a disabled client, as opposed to a network or server error.
+var ErrJWTGrantRejected = errors.New("jwt grant rejected")
+
 // jwtGrantHttpClient is shared by all grant calls, so its pool keeps connections to Keycloak open between them.
 // http.DefaultTransport keeps 2 idle connections per host; under parallel load every further connection
 // would be closed after use and dialed again on the next call.
@@ -183,6 +187,10 @@ func ExchangeUserTokenJWTGrant(keycloakEndpoint, clientId, clientSecret string, 
 		ErrorDescription string `json:"error_description"`
 	}
 	_ = json.Unmarshal(body, &errResp)
+	if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+		err = fmt.Errorf("%w: status %d, error=%q, error_description=%q", ErrJWTGrantRejected, resp.StatusCode, errResp.Error, errResp.ErrorDescription)
+		return
+	}
 	err = fmt.Errorf("jwt grant failed: status %d, error=%q, error_description=%q", resp.StatusCode, errResp.Error, errResp.ErrorDescription)
 	return
 }
@@ -267,7 +275,8 @@ func (this *JWTGrantTokenSource) Token(userId string) (Token, error) {
 	}()
 	call.err = errors.New("jwt grant aborted")
 	if len(this.keys.keys) == 0 {
-		call.token, expiration, call.err = ExchangeUserToken(this.keycloakEndpoint, this.clientId, this.clientSecret, userId)
+		// with the timeout of the grant client: a hanging Keycloak would otherwise hold the inflight entry of userId forever
+		call.token, expiration, call.err = exchangeUserToken(jwtGrantHttpClient, this.keycloakEndpoint, this.clientId, this.clientSecret, userId)
 	} else {
 		call.token, expiration, call.err = ExchangeUserTokenJWTGrant(this.keycloakEndpoint, this.clientId, this.clientSecret, this.keys, userId)
 	}
