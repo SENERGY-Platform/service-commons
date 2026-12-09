@@ -29,7 +29,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync"
 	"time"
 
@@ -50,12 +49,15 @@ var jwtGrantHttpClient = func() *http.Client {
 	return &http.Client{Timeout: 30 * time.Second, Transport: transport}
 }()
 
-// JWTGrantRetryWait is the pause before the single retry after "Invalid signature".
-// Keycloak reloads an unknown kid from the JWKS URL at most every 10 seconds, so a freshly
-// rotated key may be rejected once. Tests may shorten it.
-var JWTGrantRetryWait = 11 * time.Second
-
 const jwtGrantAssertionLifetime = 60 * time.Second
+
+// JWTGrantIssuer is the issuer of the assertions of a client. Keycloak requires an https URL,
+// unique per identity provider, but never fetches it: the identity provider jwt-grant-<client id>
+// holds the public keys itself. The reserved top-level domain .invalid makes that visible.
+// realm.py in rancher-2-defs builds the same string; neither side escapes the client id.
+func JWTGrantIssuer(clientId string) string {
+	return "https://jwt-grant.invalid/" + clientId
+}
 
 type assertionKey struct {
 	key *ecdsa.PrivateKey
@@ -63,7 +65,8 @@ type assertionKey struct {
 }
 
 // AssertionKeys holds EC P-256 private keys for signing JWT authorization grant assertions.
-// The first key signs, all keys are published by JWKSHandler.
+// The first key signs; further keys are accepted, so that the secret may hold the old key behind the
+// new one during a rotation. The kid of a key is its RFC 7638 thumbprint, as the JWKS at the identity provider has it.
 type AssertionKeys struct {
 	keys []assertionKey
 }
@@ -125,43 +128,6 @@ func thumbprint(pub *ecdsa.PublicKey) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
-type jwk struct {
-	Kty string `json:"kty"`
-	Crv string `json:"crv"`
-	X   string `json:"x"`
-	Y   string `json:"y"`
-	Kid string `json:"kid"`
-	Use string `json:"use"`
-	Alg string `json:"alg"`
-}
-
-// JWKSHandler serves the public parts of all keys as JWKS.
-func JWKSHandler(keys AssertionKeys) http.Handler {
-	set := struct {
-		Keys []jwk `json:"keys"`
-	}{Keys: []jwk{}}
-	for _, k := range keys.keys {
-		set.Keys = append(set.Keys, jwk{
-			Kty: "EC",
-			Crv: "P-256",
-			X:   base64.RawURLEncoding.EncodeToString(padded32(k.key.PublicKey.X.Bytes())),
-			Y:   base64.RawURLEncoding.EncodeToString(padded32(k.key.PublicKey.Y.Bytes())),
-			Kid: k.kid,
-			Use: "sig",
-			Alg: "ES256",
-		})
-	}
-	body, err := json.Marshal(set)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err != nil {
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(body)
-	})
-}
-
 func (keys AssertionKeys) signAssertion(issuer, audience, userId string) (string, error) {
 	if len(keys.keys) == 0 {
 		return "", errors.New("no assertion key loaded")
@@ -181,54 +147,44 @@ func (keys AssertionKeys) signAssertion(issuer, audience, userId string) (string
 }
 
 // ExchangeUserTokenJWTGrant obtains a user token with the JWT authorization grant (RFC 7523).
-// The assertion is signed by the first of keys, Keycloak verifies it against the JWKS served at the issuer.
-// An "Invalid signature" rejection is retried once after JWTGrantRetryWait, to bridge a key rotation.
-func ExchangeUserTokenJWTGrant(keycloakEndpoint, clientId, clientSecret, issuer string, keys AssertionKeys, userId string) (token Token, expiration time.Duration, err error) {
+// The assertion is signed by the first of keys with the issuer JWTGrantIssuer(clientId); Keycloak verifies it
+// against the public keys stored at the identity provider jwt-grant-<client id>.
+func ExchangeUserTokenJWTGrant(keycloakEndpoint, clientId, clientSecret string, keys AssertionKeys, userId string) (token Token, expiration time.Duration, err error) {
 	realmUrl := keycloakEndpoint + "/auth/realms/master"
-	for attempt := 0; ; attempt++ {
-		var assertion string
-		assertion, err = keys.signAssertion(issuer, realmUrl, userId)
-		if err != nil {
-			return
-		}
-		var resp *http.Response
-		resp, err = jwtGrantHttpClient.PostForm(realmUrl+"/protocol/openid-connect/token", url.Values{
-			"client_id":     {clientId},
-			"client_secret": {clientSecret},
-			"grant_type":    {jwtGrantType},
-			"assertion":     {assertion},
-		})
-		if err != nil {
-			// the url.Error would carry the request URL only, never the form
-			return
-		}
-		if resp.StatusCode == http.StatusOK {
-			var openIdToken OpenidToken
-			err = json.NewDecoder(resp.Body).Decode(&openIdToken)
-			// read to EOF, an unread rest keeps the connection from returning to the pool
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-			resp.Body.Close()
-			if err != nil {
-				return
-			}
-			token, err = Parse("Bearer " + openIdToken.AccessToken)
-			return token, (time.Duration(openIdToken.ExpiresIn - 5)) * time.Second, err // subtract 5 seconds from expiration as a buffer
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
-		var errResp struct {
-			Error            string `json:"error"`
-			ErrorDescription string `json:"error_description"`
-		}
-		_ = json.Unmarshal(body, &errResp)
-		if attempt == 0 && resp.StatusCode == http.StatusBadRequest && errResp.Error == "invalid_grant" &&
-			strings.Contains(errResp.ErrorDescription, "Invalid signature") {
-			time.Sleep(JWTGrantRetryWait)
-			continue
-		}
-		err = fmt.Errorf("jwt grant failed: status %d, error=%q, error_description=%q", resp.StatusCode, errResp.Error, errResp.ErrorDescription)
+	assertion, err := keys.signAssertion(JWTGrantIssuer(clientId), realmUrl, userId)
+	if err != nil {
 		return
 	}
+	resp, err := jwtGrantHttpClient.PostForm(realmUrl+"/protocol/openid-connect/token", url.Values{
+		"client_id":     {clientId},
+		"client_secret": {clientSecret},
+		"grant_type":    {jwtGrantType},
+		"assertion":     {assertion},
+	})
+	if err != nil {
+		// the url.Error would carry the request URL only, never the form
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		var openIdToken OpenidToken
+		err = json.NewDecoder(resp.Body).Decode(&openIdToken)
+		// read to EOF, an unread rest keeps the connection from returning to the pool
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		if err != nil {
+			return
+		}
+		token, err = Parse("Bearer " + openIdToken.AccessToken)
+		return token, (time.Duration(openIdToken.ExpiresIn - 5)) * time.Second, err // subtract 5 seconds from expiration as a buffer
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var errResp struct {
+		Error            string `json:"error"`
+		ErrorDescription string `json:"error_description"`
+	}
+	_ = json.Unmarshal(body, &errResp)
+	err = fmt.Errorf("jwt grant failed: status %d, error=%q, error_description=%q", resp.StatusCode, errResp.Error, errResp.ErrorDescription)
+	return
 }
 
 // JWTGrantTokenSource returns user tokens from the JWT authorization grant and keeps each until shortly before it expires.
@@ -240,7 +196,6 @@ type JWTGrantTokenSource struct {
 	keycloakEndpoint string
 	clientId         string
 	clientSecret     string
-	issuer           string
 	keys             AssertionKeys
 
 	mux       sync.Mutex
@@ -263,12 +218,11 @@ type grantCall struct {
 // jwtGrantSweepInterval bounds how often expired tokens are removed from a JWTGrantTokenSource.
 const jwtGrantSweepInterval = time.Minute
 
-func NewJWTGrantTokenSource(keycloakEndpoint, clientId, clientSecret, issuer string, keys AssertionKeys) *JWTGrantTokenSource {
+func NewJWTGrantTokenSource(keycloakEndpoint, clientId, clientSecret string, keys AssertionKeys) *JWTGrantTokenSource {
 	return &JWTGrantTokenSource{
 		keycloakEndpoint: keycloakEndpoint,
 		clientId:         clientId,
 		clientSecret:     clientSecret,
-		issuer:           issuer,
 		keys:             keys,
 		tokens:           map[string]cachedGrantToken{},
 		inflight:         map[string]*grantCall{},
@@ -315,7 +269,7 @@ func (this *JWTGrantTokenSource) Token(userId string) (Token, error) {
 	if len(this.keys.keys) == 0 {
 		call.token, expiration, call.err = ExchangeUserToken(this.keycloakEndpoint, this.clientId, this.clientSecret, userId)
 	} else {
-		call.token, expiration, call.err = ExchangeUserTokenJWTGrant(this.keycloakEndpoint, this.clientId, this.clientSecret, this.issuer, this.keys, userId)
+		call.token, expiration, call.err = ExchangeUserTokenJWTGrant(this.keycloakEndpoint, this.clientId, this.clientSecret, this.keys, userId)
 	}
 	return call.token, call.err
 }

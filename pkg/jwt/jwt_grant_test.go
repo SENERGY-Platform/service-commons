@@ -66,15 +66,17 @@ type jwksDoc struct {
 	Keys []map[string]string `json:"keys"`
 }
 
-func fetchJWKS(t *testing.T, keys AssertionKeys) (jwksDoc, *httptest.ResponseRecorder) {
-	t.Helper()
-	rec := httptest.NewRecorder()
-	JWKSHandler(keys).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/jwt-grant/jwks", nil))
-	var doc jwksDoc
-	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
-		t.Fatal(err)
+// publicKeys lists kid, x and y of the loaded keys, the members Keycloak gets in the JWKS of the identity provider.
+func publicKeys(keys AssertionKeys) jwksDoc {
+	doc := jwksDoc{}
+	for _, k := range keys.keys {
+		doc.Keys = append(doc.Keys, map[string]string{
+			"kid": k.kid,
+			"x":   base64.RawURLEncoding.EncodeToString(k.key.X.FillBytes(make([]byte, 32))),
+			"y":   base64.RawURLEncoding.EncodeToString(k.key.Y.FillBytes(make([]byte, 32))),
+		})
 	}
-	return doc, rec
+	return doc
 }
 
 func pubFromJWK(t *testing.T, k map[string]string) *ecdsa.PublicKey {
@@ -106,10 +108,7 @@ func TestExchangeUserTokenJWTGrant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jwks, rec := fetchJWKS(t, keys)
-	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
-		t.Errorf("unexpected content-type %q", ct)
-	}
+	jwks := publicKeys(keys)
 
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -151,7 +150,7 @@ func TestExchangeUserTokenJWTGrant(t *testing.T) {
 			t.Errorf("typ: %v", parsed.Header["typ"])
 		}
 		aud, _ := claims.GetAudience()
-		if claims["iss"] != "http://svc/jwt-grant" || claims["sub"] != "user-1" || len(aud) != 1 || aud[0] != server.URL+"/auth/realms/master" {
+		if claims["iss"] != "https://jwt-grant.invalid/client" || claims["sub"] != "user-1" || len(aud) != 1 || aud[0] != server.URL+"/auth/realms/master" {
 			t.Errorf("unexpected claims %v", claims)
 		}
 		iat, _ := claims.GetIssuedAt()
@@ -166,7 +165,7 @@ func TestExchangeUserTokenJWTGrant(t *testing.T) {
 	}))
 	defer server.Close()
 
-	token, exp, err := ExchangeUserTokenJWTGrant(server.URL, "client", "secret", "http://svc/jwt-grant", keys, "user-1")
+	token, exp, err := ExchangeUserTokenJWTGrant(server.URL, "client", "secret", keys, "user-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,56 +177,7 @@ func TestExchangeUserTokenJWTGrant(t *testing.T) {
 	}
 }
 
-func TestExchangeUserTokenJWTGrantRetryOnInvalidSignature(t *testing.T) {
-	JWTGrantRetryWait = 5 * time.Millisecond
-	t.Cleanup(func() { JWTGrantRetryWait = 11 * time.Second })
-	_, pemData := genECPEM(t, elliptic.P256(), true)
-	keys, _ := LoadAssertionKeys(pemData)
-
-	var calls atomic.Int32
-	var jtis []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseForm()
-		parts := strings.Split(r.PostForm.Get("assertion"), ".")
-		payload, _ := base64.RawURLEncoding.DecodeString(parts[1])
-		var c map[string]any
-		_ = json.Unmarshal(payload, &c)
-		jtis = append(jtis, c["jti"].(string))
-		if calls.Add(1) == 1 {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"Invalid signature"}`))
-			return
-		}
-		accessTokenResponse(t, w)
-	}))
-	defer server.Close()
-
-	if _, _, err := ExchangeUserTokenJWTGrant(server.URL, "c", "s", "iss", keys, "u"); err != nil {
-		t.Fatal(err)
-	}
-	if calls.Load() != 2 || jtis[0] == jtis[1] {
-		t.Errorf("calls=%d jtis=%v", calls.Load(), jtis)
-	}
-
-	// second rejection is returned, not retried again
-	calls.Store(0)
-	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"Invalid signature"}`))
-	}))
-	defer failing.Close()
-	if _, _, err := ExchangeUserTokenJWTGrant(failing.URL, "c", "s", "iss", keys, "u"); err == nil {
-		t.Fatal("expected error")
-	}
-	if calls.Load() != 2 {
-		t.Errorf("calls=%d", calls.Load())
-	}
-}
-
-func TestExchangeUserTokenJWTGrantNoRetryOnOtherErrors(t *testing.T) {
-	JWTGrantRetryWait = 5 * time.Millisecond
-	t.Cleanup(func() { JWTGrantRetryWait = 11 * time.Second })
+func TestExchangeUserTokenJWTGrantError(t *testing.T) {
 	_, pemData := genECPEM(t, elliptic.P256(), false)
 	keys, _ := LoadAssertionKeys(pemData)
 
@@ -239,7 +189,7 @@ func TestExchangeUserTokenJWTGrantNoRetryOnOtherErrors(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, _, err := ExchangeUserTokenJWTGrant(server.URL, "c", "topsecret", "iss", keys, "u")
+	_, _, err := ExchangeUserTokenJWTGrant(server.URL, "c", "topsecret", keys, "u")
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -256,6 +206,13 @@ func TestExchangeUserTokenJWTGrantNoRetryOnOtherErrors(t *testing.T) {
 	}
 }
 
+// realm.py in rancher-2-defs builds the same issuer for the identity provider of each client.
+func TestJWTGrantIssuer(t *testing.T) {
+	if got := JWTGrantIssuer("cert-kong-proxy"); got != "https://jwt-grant.invalid/cert-kong-proxy" {
+		t.Errorf("issuer %q", got)
+	}
+}
+
 func TestTwoKeys(t *testing.T) {
 	k1, p1 := genECPEM(t, elliptic.P256(), false)
 	k2, p2 := genECPEM(t, elliptic.P256(), true)
@@ -263,21 +220,13 @@ func TestTwoKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	doc, _ := fetchJWKS(t, keys)
+	doc := publicKeys(keys)
 	if len(doc.Keys) != 2 {
 		t.Fatalf("keys: %v", doc.Keys)
 	}
 	for i, k := range []*ecdsa.PrivateKey{k1, k2} {
 		if !pubFromJWK(t, doc.Keys[i]).Equal(&k.PublicKey) {
 			t.Errorf("key %d mismatch", i)
-		}
-		for f, want := range map[string]string{"kty": "EC", "crv": "P-256", "use": "sig", "alg": "ES256"} {
-			if doc.Keys[i][f] != want {
-				t.Errorf("key %d %s=%q", i, f, doc.Keys[i][f])
-			}
-		}
-		if _, ok := doc.Keys[i]["d"]; ok {
-			t.Error("private part published")
 		}
 	}
 
@@ -306,9 +255,8 @@ func TestThumbprint(t *testing.T) {
 	canonical, _ := json.Marshal(map[string]string{"kty": "EC", "crv": "P-256", "x": x, "y": y})
 	sum := sha256.Sum256(canonical)
 	want := base64.RawURLEncoding.EncodeToString(sum[:])
-	doc, _ := fetchJWKS(t, keys)
-	if doc.Keys[0]["kid"] != want {
-		t.Errorf("kid %q want %q", doc.Keys[0]["kid"], want)
+	if keys.keys[0].kid != want {
+		t.Errorf("kid %q want %q", keys.keys[0].kid, want)
 	}
 	if strings.Contains(want, "=") {
 		t.Error("padding")
@@ -392,7 +340,7 @@ func TestJWTGrantConnectionReuse(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if _, _, err := ExchangeUserTokenJWTGrant(server.URL, "client", "secret", "http://issuer", keys, "user-1"); err != nil {
+				if _, _, err := ExchangeUserTokenJWTGrant(server.URL, "client", "secret", keys, "user-1"); err != nil {
 					t.Error(err)
 				}
 			}()
@@ -410,7 +358,7 @@ func TestJWTGrantConnectionReuse(t *testing.T) {
 func TestJWTGrantTokenSourceCache(t *testing.T) {
 	keys := testGrantKeys(t)
 	server, requests, _ := countingServer(t, 300, 0)
-	source := NewJWTGrantTokenSource(server.URL, "client", "secret", "http://issuer", keys)
+	source := NewJWTGrantTokenSource(server.URL, "client", "secret", keys)
 	for i := 0; i < 3; i++ {
 		if _, err := source.Token("user-1"); err != nil {
 			t.Fatal(err)
@@ -430,7 +378,7 @@ func TestJWTGrantTokenSourceCache(t *testing.T) {
 func TestJWTGrantTokenSourceSharesConcurrentGrant(t *testing.T) {
 	keys := testGrantKeys(t)
 	server, requests, _ := countingServer(t, 300, 100*time.Millisecond)
-	source := NewJWTGrantTokenSource(server.URL, "client", "secret", "http://issuer", keys)
+	source := NewJWTGrantTokenSource(server.URL, "client", "secret", keys)
 	wg := sync.WaitGroup{}
 	for i := 0; i < 50; i++ {
 		wg.Add(1)
@@ -452,7 +400,7 @@ func TestJWTGrantTokenSourceExpiry(t *testing.T) {
 	keys := testGrantKeys(t)
 	// expires_in 6 leaves 1 s after the 5 s buffer
 	server, requests, _ := countingServer(t, 6, 0)
-	source := NewJWTGrantTokenSource(server.URL, "client", "secret", "http://issuer", keys)
+	source := NewJWTGrantTokenSource(server.URL, "client", "secret", keys)
 	if _, err := source.Token("user-1"); err != nil {
 		t.Fatal(err)
 	}
@@ -477,7 +425,7 @@ func TestJWTGrantTokenSourceDoesNotCacheErrors(t *testing.T) {
 		accessTokenResponse(t, w)
 	}))
 	defer server.Close()
-	source := NewJWTGrantTokenSource(server.URL, "client", "secret", "http://issuer", keys)
+	source := NewJWTGrantTokenSource(server.URL, "client", "secret", keys)
 	if _, err := source.Token("user-1"); err == nil {
 		t.Fatal("expected error from first grant")
 	}
@@ -495,7 +443,7 @@ func BenchmarkExchangeUserTokenJWTGrantParallel(b *testing.B) {
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			if _, _, err := ExchangeUserTokenJWTGrant(server.URL, "client", "secret", "http://issuer", keys, "user-1"); err != nil {
+			if _, _, err := ExchangeUserTokenJWTGrant(server.URL, "client", "secret", keys, "user-1"); err != nil {
 				b.Error(err)
 			}
 		}
@@ -521,7 +469,7 @@ func TestJWTGrantTokenSourceWithoutKeysUsesLegacyExchange(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(OpenidToken{AccessToken: at, ExpiresIn: 300})
 	}))
 	defer server.Close()
-	source := NewJWTGrantTokenSource(server.URL, "client", "secret", "", AssertionKeys{})
+	source := NewJWTGrantTokenSource(server.URL, "client", "secret", AssertionKeys{})
 	for i := 0; i < 2; i++ {
 		token, err := source.Token("user-1")
 		if err != nil || token.GetUserId() != "user-1" {
