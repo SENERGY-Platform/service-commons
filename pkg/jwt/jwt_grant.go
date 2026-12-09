@@ -234,6 +234,8 @@ func ExchangeUserTokenJWTGrant(keycloakEndpoint, clientId, clientSecret, issuer 
 // JWTGrantTokenSource returns user tokens from the JWT authorization grant and keeps each until shortly before it expires.
 // Concurrent requests for the same user while no valid token is cached share one grant call.
 // Failed grants are not cached.
+// Without keys it uses the legacy token exchange (ExchangeUserToken), so a service can be deployed
+// before its keys and identity provider exist.
 type JWTGrantTokenSource struct {
 	keycloakEndpoint string
 	clientId         string
@@ -310,6 +312,10 @@ func (this *JWTGrantTokenSource) Token(userId string) (Token, error) {
 		close(call.done)
 	}()
 	call.err = errors.New("jwt grant aborted")
-	call.token, expiration, call.err = ExchangeUserTokenJWTGrant(this.keycloakEndpoint, this.clientId, this.clientSecret, this.issuer, this.keys, userId)
+	if len(this.keys.keys) == 0 {
+		call.token, expiration, call.err = ExchangeUserToken(this.keycloakEndpoint, this.clientId, this.clientSecret, userId)
+	} else {
+		call.token, expiration, call.err = ExchangeUserTokenJWTGrant(this.keycloakEndpoint, this.clientId, this.clientSecret, this.issuer, this.keys, userId)
+	}
 	return call.token, call.err
 }

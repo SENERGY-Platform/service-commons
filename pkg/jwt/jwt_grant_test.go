@@ -502,3 +502,33 @@ func BenchmarkExchangeUserTokenJWTGrantParallel(b *testing.B) {
 	})
 	b.ReportMetric(float64(conns.Load()), "conns")
 }
+
+func TestJWTGrantTokenSourceWithoutKeysUsesLegacyExchange(t *testing.T) {
+	at, err := golangjwt.NewWithClaims(golangjwt.SigningMethodHS256, golangjwt.MapClaims{"sub": "user-1"}).SignedString([]byte("x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests := atomic.Int64{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+		}
+		if r.Form.Get("grant_type") != "urn:ietf:params:oauth:grant-type:token-exchange" ||
+			r.Form.Get("requested_subject") != "user-1" || r.Form.Get("assertion") != "" {
+			t.Errorf("unexpected form %v", r.Form)
+		}
+		_ = json.NewEncoder(w).Encode(OpenidToken{AccessToken: at, ExpiresIn: 300})
+	}))
+	defer server.Close()
+	source := NewJWTGrantTokenSource(server.URL, "client", "secret", "", AssertionKeys{})
+	for i := 0; i < 2; i++ {
+		token, err := source.Token("user-1")
+		if err != nil || token.GetUserId() != "user-1" {
+			t.Fatal(err, token.GetUserId())
+		}
+	}
+	if requests.Load() != 1 {
+		t.Errorf("expected 1 cached legacy exchange, got %d", requests.Load())
+	}
+}
